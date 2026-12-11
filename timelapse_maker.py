@@ -14,6 +14,8 @@ CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 DEFAULTS = {
     "source_root": r"E:\Z_Satdump\Live Output\GOES",
     "output_root": r"E:\Z_Satdump\Timelapses",
+    "legacy_scan": True,          # also read the old stock-SatDump layout (session\IMAGES\sat\view\time\)
+    "legacy_root": r"E:\Z_Satdump\Live Output",
     "skip_folders": ["EMWIN", "NWS Charts", "Admin Messages", "_raw"],
     "fps": 15,
     "encoder": "nvenc_hevc",      # nvenc_hevc | x265 | x264
@@ -80,9 +82,9 @@ def file_ts(name):
 
 
 class ImageType:
-    def __init__(self, cfg, sat, view, typ):
+    def __init__(self, cfg, sat, view, typ, imgs=None):
         self.cfg, self.sat, self.view, self.typ = cfg, sat, view, typ
-        self.src = os.path.join(cfg["source_root"], sat, view, typ)
+        self.imgs = imgs or {}          # timestamp -> path
         self.out = os.path.join(cfg["output_root"], sat, view, typ)
         safe = f"{sat}_{view}_{typ}".replace(" ", "-")
         self.video = os.path.join(self.out, f"{safe}_timelapse.mp4")
@@ -93,27 +95,8 @@ class ImageType:
         return f"{self.sat}|{self.view}|{self.typ}"
 
     def images(self):
-        """All finished images, sorted by timestamp in the file name."""
-        now = time.time()
-        res = []
-        try:
-            entries = list(os.scandir(self.src))
-        except OSError:
-            return res
-        for e in entries:
-            if not e.is_file() or not e.name.lower().endswith(".png"):
-                continue
-            ts = file_ts(e.name)
-            if not ts:
-                continue
-            try:
-                if now - e.stat().st_mtime < self.cfg["min_file_age_sec"]:
-                    continue
-            except OSError:
-                continue
-            res.append((ts, e.path))
-        res.sort()
-        return res
+        """All finished images as (timestamp, path), sorted by time."""
+        return sorted(self.imgs.items())
 
     def state(self):
         if os.path.exists(self.state_path):
@@ -133,24 +116,112 @@ class ImageType:
         os.replace(tmp, self.state_path)
 
 
+# Old (stock SatDump 1.x) layout:
+#   <Live Output>\<session>\IMAGES\<sat>\<view>\<YYYY-MM-DD_HH-MM-SS>\abi_rgb_<Name>[_map].png
+#                                                                     \G19_<band>_<YYYYMMDDTHHMMSSZ>.png
+#   (also ...\L2\<sat>\<view>\<time>\...).  Mapped to the same type names the organized layout uses,
+#   so old and new images of one type end up in the same video.
+TSDIR_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})(?:_dup\d+)?$")
+CHAN_RE = re.compile(r"^G\d{2}_([A-Za-z0-9]+)_(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z\.png$", re.I)
+
+
+def legacy_type_name(fname):
+    m = CHAN_RE.match(fname)
+    if m:
+        band = m.group(1)
+        ts = f"{m.group(2)}-{m.group(3)}-{m.group(4)}T{m.group(5)}:{m.group(6)}:{m.group(7)}Z"
+        return ("Channel " + band if band.isdigit() else band.upper()), ts
+    low = fname.lower()
+    if not low.endswith(".png"):
+        return None, None
+    stem = fname[:-4]
+    if stem.lower().startswith("abi_rgb_"):
+        stem = stem[8:]
+    is_map = stem.lower().endswith("_map")
+    if is_map:
+        stem = stem[:-4]
+    name = stem.replace("_", " ").strip()
+    if not name:
+        return None, None
+    return name + (" (map)" if is_map else ""), None
+
+
+def _add(index, cfg, sat, view, typ, ts, entry, now):
+    try:
+        if now - entry.stat().st_mtime < cfg["min_file_age_sec"]:
+            return
+    except OSError:
+        return
+    index.setdefault((sat, view, typ), {}).setdefault(ts, entry.path)
+
+
+def _subdirs(path):
+    try:
+        return [e for e in os.scandir(path) if e.is_dir()]
+    except OSError:
+        return []
+
+
+def scan_legacy(cfg, index, now):
+    root = cfg.get("legacy_root") or ""
+    if not os.path.isdir(root):
+        return
+    # find IMAGES / L2 folders up to 3 levels down (root, session folders, GOES\_raw)
+    found, level = [], [root]
+    for _ in range(3):
+        nxt = []
+        for d in level:
+            for e in _subdirs(d):
+                if e.name.upper() in ("IMAGES", "L2"):
+                    found.append(e.path)
+                else:
+                    nxt.append(e.path)
+        level = nxt
+    for base in found:
+        for sat in _subdirs(base):
+            for view in _subdirs(sat.path):
+                for tsd in _subdirs(view.path):
+                    m = TSDIR_RE.match(tsd.name)
+                    if not m:
+                        continue
+                    dir_ts = f"{m.group(1)}T{m.group(2)}:{m.group(3)}:{m.group(4)}Z"
+                    try:
+                        files = list(os.scandir(tsd.path))
+                    except OSError:
+                        continue
+                    for f in files:
+                        if not f.is_file():
+                            continue
+                        typ, ts = legacy_type_name(f.name)
+                        if typ:
+                            _add(index, cfg, sat.name, view.name, typ, ts or dir_ts, f, now)
+
+
 def scan_types(cfg):
+    """Find every image type in the organized layout and (optionally) the old SatDump layout."""
+    now = time.time()
+    index = {}
     root = cfg["source_root"]
     skip = set(cfg["skip_folders"])
-    types = []
-    if not os.path.isdir(root):
-        return types
-    for sat in sorted(os.listdir(root)):
-        sp = os.path.join(root, sat)
-        if sat in skip or not os.path.isdir(sp):
-            continue
-        for view in sorted(os.listdir(sp)):
-            vp = os.path.join(sp, view)
-            if not os.path.isdir(vp):
+    if os.path.isdir(root):
+        for sat in _subdirs(root):
+            if sat.name in skip:
                 continue
-            for typ in sorted(os.listdir(vp)):
-                if os.path.isdir(os.path.join(vp, typ)):
-                    types.append(ImageType(cfg, sat, view, typ))
-    return types
+            for view in _subdirs(sat.path):
+                for typ in _subdirs(view.path):
+                    index.setdefault((sat.name, view.name, typ.name), {})
+                    try:
+                        files = list(os.scandir(typ.path))
+                    except OSError:
+                        continue
+                    for f in files:
+                        if f.is_file() and f.name.lower().endswith(".png"):
+                            ts = file_ts(f.name)
+                            if ts:
+                                _add(index, cfg, sat.name, view.name, typ.name, ts, f, now)
+    if cfg.get("legacy_scan"):
+        scan_legacy(cfg, index, now)
+    return [ImageType(cfg, s, v, t, imgs) for (s, v, t), imgs in sorted(index.items())]
 
 
 def encoder_args(cfg):
@@ -404,6 +475,25 @@ def run_gui():
     ttk.Label(top2, text="(X/Y are used with \"Custom X/Y\", in pixels from the top-left corner)").pack(
         side="left", padx=8)
 
+    from tkinter import filedialog
+    top3 = ttk.Frame(root, padding=(6, 0, 6, 6))
+    top3.pack(fill="x")
+    src_v = tk.StringVar(value=cfg["source_root"])
+    leg_v = tk.StringVar(value=cfg["legacy_root"])
+    out_v = tk.StringVar(value=cfg["output_root"])
+    legon_v = tk.BooleanVar(value=cfg["legacy_scan"])
+
+    def folder_field(label, var):
+        ttk.Label(top3, text=label).pack(side="left")
+        ttk.Entry(top3, textvariable=var, width=30).pack(side="left", padx=2)
+        ttk.Button(top3, text="...", width=3,
+                   command=lambda: var.set(filedialog.askdirectory(initialdir=var.get()) or var.get())
+                   ).pack(side="left", padx=(0, 10))
+    folder_field("Organized GOES folder", src_v)
+    ttk.Checkbutton(top3, text="Old SatDump layout in", variable=legon_v).pack(side="left")
+    folder_field("", leg_v)
+    folder_field("Videos to", out_v)
+
     btns = ttk.Frame(root, padding=(6, 0))
     btns.pack(fill="x")
 
@@ -435,7 +525,9 @@ def run_gui():
                    auto_update=bool(auto_v.get()), auto_minutes=max(5, int(mins_v.get())),
                    stamp=bool(stamp_v.get()), stamp_pos=spos_v.get(), stamp_x=int(sx_v.get()),
                    stamp_y=int(sy_v.get()), stamp_size=int(ssize_v.get()),
-                   stamp_color=scol_v.get().strip() or "white")
+                   stamp_color=scol_v.get().strip() or "white",
+                   source_root=src_v.get(), legacy_root=leg_v.get(), output_root=out_v.get(),
+                   legacy_scan=bool(legon_v.get()))
         save_config(cfg)
         return cfg
 
@@ -469,12 +561,17 @@ def run_gui():
         busy["on"] = True
         stop_flag.clear()
 
+        keys = [it.key for it in items]
+
         def work():
             b = Builder(c, log, progress, stop_flag)
-            for i, it in enumerate(items, 1):
+            msgs.put(("status", "Scanning image folders..."))
+            fresh = {t.key: t for t in scan_types(c)}
+            todo = [fresh[k] for k in keys if k in fresh]
+            for i, it in enumerate(todo, 1):
                 if stop_flag.is_set():
                     break
-                msgs.put(("status", f"[{i}/{len(items)}] {it.sat} / {it.view} / {it.typ}"))
+                msgs.put(("status", f"[{i}/{len(todo)}] {it.sat} / {it.view} / {it.typ}"))
                 try:
                     b.update(it, rebuild)
                 except Exception as e:

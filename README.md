@@ -5,6 +5,15 @@ at the original resolution, in time order (from the timestamp in each file name)
 
 Videos go to `E:\Z_Satdump\Timelapses\<sat>\<view>\<type>\<name>_timelapse.mp4`.
 
+## Works with both SatDump layouts
+- **Organized layout** (the KC9oXP SatDump fork): `<Live Output>\GOES\<sat>\<view>\<type>\..._2026-12-03_00-00-21Z.png`
+- **Old stock SatDump layout** (1.x): `<Live Output>\<session>\IMAGES\<sat>\<view>\2026-12-03_00-00-21\abi_rgb_<Name>[_map].png`
+  and `G19_13_20261203T000021Z.png` (also the `L2` folder). Tick **Old SatDump layout in** and point it at your Live Output folder.
+
+Old file names map to the same type names (`abi_rgb_ABI_False_Color_map.png` -> `ABI False Color (map)`,
+`G19_13_...` -> `Channel 13`), so images from both layouts go into one video per type. Duplicates
+(same type and time) are used once.
+
 ## Use
 - Double-click **GOES Time-lapse Maker** on the desktop.
 - Select types, click **Build / update selected**, or **Build / update ALL**.
