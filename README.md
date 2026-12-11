@@ -21,6 +21,14 @@ Old file names map to the same type names (`abi_rgb_ABI_False_Color_map.png` -> 
 - Tick **Auto-update every N min** and leave the window open to keep all videos current.
 - Double-click a row to play its video.
 
+## Speed
+- Images are fed to ffmpeg through a pipe and decoded on all CPU cores.
+- NVENC uses preset p4 with split-frame encoding, which uses both encoder chips on RTX 40-series cards.
+  The app turns split mode off by itself if your GPU doesn't support it.
+- **Types at once** (default 3) encodes several image types in parallel.
+- Benchmark on a Ryzen 9 7900X3D + RTX 4070 Ti, three 5424x5424 Full Disk types (1087 frames) with the date stamp:
+  158 s before, 19 s after (about 57 frames/s).
+
 ## Settings
 - **FPS**: frames per second of the time-lapse (default 15).
 - **Encoder**: `nvenc_hevc` (RTX GPU, fast, default), `x265` (CPU, smaller files, slower), `x264` (plays everywhere).
