@@ -1,0 +1,556 @@
+"""
+GOES Time-lapse Maker
+Builds one compressed video per image type from E:\\Z_Satdump\\Live Output\\GOES\\<sat>\\<view>\\<type>\\
+at the original image resolution, sorted by the timestamp in each file name.
+Videos are updated incrementally: only new images are encoded, then the pieces are joined
+without re-encoding.
+
+Run with no arguments for the window, or:  pythonw timelapse_maker.py --update-all   (no window)
+"""
+import json, os, re, shutil, struct, subprocess, sys, threading, time, queue, datetime, glob
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(APP_DIR, "config.json")
+DEFAULTS = {
+    "source_root": r"E:\Z_Satdump\Live Output\GOES",
+    "output_root": r"E:\Z_Satdump\Timelapses",
+    "skip_folders": ["EMWIN", "NWS Charts", "Admin Messages", "_raw"],
+    "fps": 15,
+    "encoder": "nvenc_hevc",      # nvenc_hevc | x265 | x264
+    "quality": 26,                # lower = better quality / bigger file
+    "auto_update": False,
+    "auto_minutes": 30,
+    "min_file_age_sec": 60,       # ignore images still being written
+    "ffmpeg": "",
+    "stamp": False,               # burn date/time from the file name into each frame
+    "stamp_pos": "Bottom left",   # see STAMP_POSITIONS, or "Custom X/Y"
+    "stamp_x": 20,                # pixels from the left (Custom X/Y only)
+    "stamp_y": 20,                # pixels from the top (Custom X/Y only)
+    "stamp_size": 0,              # font size in pixels, 0 = automatic (image height / 35)
+    "stamp_color": "white",
+    "stamp_font": r"C:\Windows\Fonts\arial.ttf",
+}
+TS_RE = re.compile(r"_(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})Z", re.I)
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                cfg.update(json.load(f))
+        except Exception:
+            pass
+    return cfg
+
+
+def save_config(cfg):
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+
+
+def find_ffmpeg(cfg):
+    if cfg.get("ffmpeg") and os.path.exists(cfg["ffmpeg"]):
+        return cfg["ffmpeg"]
+    p = shutil.which("ffmpeg")
+    if p:
+        return p
+    pk = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WinGet", "Packages")
+    hits = glob.glob(os.path.join(pk, "Gyan.FFmpeg*", "*", "bin", "ffmpeg.exe"))
+    if hits:
+        return sorted(hits)[-1]
+    local = os.path.join(APP_DIR, "ffmpeg.exe")
+    return local if os.path.exists(local) else None
+
+
+def png_size(path):
+    with open(path, "rb") as f:
+        head = f.read(24)
+    if head[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    return struct.unpack(">II", head[16:24])
+
+
+def file_ts(name):
+    m = TS_RE.search(name)
+    if not m:
+        return None
+    return f"{m.group(1)}T{m.group(2)}:{m.group(3)}:{m.group(4)}Z"
+
+
+class ImageType:
+    def __init__(self, cfg, sat, view, typ):
+        self.cfg, self.sat, self.view, self.typ = cfg, sat, view, typ
+        self.src = os.path.join(cfg["source_root"], sat, view, typ)
+        self.out = os.path.join(cfg["output_root"], sat, view, typ)
+        safe = f"{sat}_{view}_{typ}".replace(" ", "-")
+        self.video = os.path.join(self.out, f"{safe}_timelapse.mp4")
+        self.state_path = os.path.join(self.out, "state.json")
+
+    @property
+    def key(self):
+        return f"{self.sat}|{self.view}|{self.typ}"
+
+    def images(self):
+        """All finished images, sorted by timestamp in the file name."""
+        now = time.time()
+        res = []
+        try:
+            entries = list(os.scandir(self.src))
+        except OSError:
+            return res
+        for e in entries:
+            if not e.is_file() or not e.name.lower().endswith(".png"):
+                continue
+            ts = file_ts(e.name)
+            if not ts:
+                continue
+            try:
+                if now - e.stat().st_mtime < self.cfg["min_file_age_sec"]:
+                    continue
+            except OSError:
+                continue
+            res.append((ts, e.path))
+        res.sort()
+        return res
+
+    def state(self):
+        if os.path.exists(self.state_path):
+            try:
+                with open(self.state_path, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+        return {"last_ts": "", "frames": 0, "segments": [], "width": 0, "height": 0,
+                "encoder": "", "fps": 0, "first_ts": ""}
+
+    def save_state(self, st):
+        os.makedirs(self.out, exist_ok=True)
+        tmp = self.state_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f, indent=2)
+        os.replace(tmp, self.state_path)
+
+
+def scan_types(cfg):
+    root = cfg["source_root"]
+    skip = set(cfg["skip_folders"])
+    types = []
+    if not os.path.isdir(root):
+        return types
+    for sat in sorted(os.listdir(root)):
+        sp = os.path.join(root, sat)
+        if sat in skip or not os.path.isdir(sp):
+            continue
+        for view in sorted(os.listdir(sp)):
+            vp = os.path.join(sp, view)
+            if not os.path.isdir(vp):
+                continue
+            for typ in sorted(os.listdir(vp)):
+                if os.path.isdir(os.path.join(vp, typ)):
+                    types.append(ImageType(cfg, sat, view, typ))
+    return types
+
+
+def encoder_args(cfg):
+    q = str(cfg["quality"])
+    enc = cfg["encoder"]
+    if enc == "x265":
+        return ["-c:v", "libx265", "-preset", "medium", "-crf", q, "-tag:v", "hvc1",
+                "-x265-params", "log-level=error"]
+    if enc == "x264":
+        return ["-c:v", "libx264", "-preset", "medium", "-crf", q]
+    return ["-c:v", "hevc_nvenc", "-preset", "p6", "-tune", "hq", "-rc", "vbr",
+            "-cq", q, "-b:v", "0", "-tag:v", "hvc1"]
+
+
+STAMP_POSITIONS = {
+    "Top left": ("{m}", "{m}"),
+    "Top center": ("(w-tw)/2", "{m}"),
+    "Top right": ("w-tw-{m}", "{m}"),
+    "Bottom left": ("{m}", "h-th-{m}"),
+    "Bottom center": ("(w-tw)/2", "h-th-{m}"),
+    "Bottom right": ("w-tw-{m}", "h-th-{m}"),
+    "Custom X/Y": None,
+}
+
+
+def stamp_sig(cfg):
+    if not cfg.get("stamp"):
+        return "nostamp"
+    return "stamp:{}:{}:{}:{}:{}".format(cfg["stamp_pos"], cfg["stamp_x"], cfg["stamp_y"],
+                                       cfg["stamp_size"], cfg["stamp_color"])
+
+
+def stamp_filter(cfg, height):
+    """drawtext filter that prints each frame's timestamp (from its file name)."""
+    size = int(cfg.get("stamp_size") or 0) or max(16, height // 35)
+    margin = max(8, size // 2)
+    pos = STAMP_POSITIONS.get(cfg.get("stamp_pos"), STAMP_POSITIONS["Bottom left"])
+    if pos is None:
+        x, y = str(int(cfg.get("stamp_x", 20))), str(int(cfg.get("stamp_y", 20)))
+    else:
+        x, y = (s.format(m=margin) for s in pos)
+    font = cfg.get("stamp_font") or r"C:\Windows\Fonts\arial.ttf"
+    font = font.replace("\\", "/").replace(":", "\\:")
+    return (f"drawtext=fontfile='{font}':text='%{{metadata\\:ts}}':x={x}:y={y}:fontsize={size}"
+            f":fontcolor={cfg.get('stamp_color', 'white')}:box=1:boxcolor=black@0.5"
+            f":boxborderw={max(4, size // 5)}")
+
+
+class Builder:
+    def __init__(self, cfg, log, progress, stop_flag):
+        self.cfg, self.log, self.progress, self.stop_flag = cfg, log, progress, stop_flag
+        self.ffmpeg = find_ffmpeg(cfg)
+
+    def run(self, args, stdout=subprocess.DEVNULL):
+        return subprocess.Popen([self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y"] + args,
+                                stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.PIPE,
+                                creationflags=CREATE_NO_WINDOW)
+
+    def update(self, it, rebuild=False):
+        if not self.ffmpeg:
+            self.log("ffmpeg not found. Install it with:  winget install Gyan.FFmpeg")
+            return False
+        st = it.state()
+        enc_sig = f"{self.cfg['encoder']}:{self.cfg['quality']}:{stamp_sig(self.cfg)}"
+        if st["segments"] and (st["encoder"] != enc_sig or st["fps"] != self.cfg["fps"]):
+            self.log(f"{it.typ}: encoder/fps/stamp settings changed, rebuilding from scratch")
+            rebuild = True
+        if rebuild:
+            shutil.rmtree(os.path.join(it.out, "segments"), ignore_errors=True)
+            st = {"last_ts": "", "frames": 0, "segments": [], "width": 0, "height": 0,
+                  "encoder": "", "fps": 0, "first_ts": ""}
+        imgs = it.images()
+        new = [p for ts, p in imgs if ts > st["last_ts"]]
+        new_ts = [ts for ts, p in imgs if ts > st["last_ts"]]
+        label = f"{it.sat} / {it.view} / {it.typ}"
+        if not new:
+            self.log(f"{label}: up to date ({st['frames']} frames)")
+            return True
+        if not st["width"]:
+            sz = png_size(new[0])
+            if not sz:
+                self.log(f"{label}: cannot read {new[0]}")
+                return False
+            st["width"], st["height"] = sz[0] - sz[0] % 2, sz[1] - sz[1] % 2
+            st["first_ts"] = new_ts[0]
+        w, h = st["width"], st["height"]
+        self.log(f"{label}: encoding {len(new)} new image(s) at {w}x{h}")
+
+        segdir = os.path.join(it.out, "segments")
+        os.makedirs(segdir, exist_ok=True)
+        seg_name = f"seg_{int(time.time())}_{len(st['segments']):04d}.mp4"
+        seg_path = os.path.join(segdir, seg_name)
+        # ffconcat list: one entry per image, each tagged with its timestamp for the stamp overlay
+        fps = self.cfg["fps"]
+        lst = os.path.join(segdir, "frames.ffconcat")
+        with open(lst, "w", encoding="utf-8") as f:
+            f.write("ffconcat version 1.0\n")
+            for ts, path in zip(new_ts, new):
+                f.write("file '" + path.replace("\\", "/").replace("'", "'\\''") + "'\n")
+                f.write(f"duration {1.0 / fps:.6f}\n")
+                f.write(f"file_packet_meta ts '{ts[:10]} {ts[11:19]} UTC'\n")
+        vf = f"scale={w}:{h}:flags=lanczos"
+        if self.cfg.get("stamp"):
+            vf += "," + stamp_filter(self.cfg, h)
+        vf += ",format=yuv420p"
+        args = ["-progress", "pipe:1", "-nostats", "-f", "concat", "-safe", "0", "-i", lst,
+                "-vf", vf, "-r", str(fps), "-fps_mode", "cfr", "-frames:v", str(len(new))] \
+            + encoder_args(self.cfg) + [seg_path]
+        p = self.run(args, stdout=subprocess.PIPE)
+        err_buf = []
+        t = threading.Thread(target=lambda: err_buf.append(p.stderr.read()), daemon=True)
+        t.start()
+        done = 0
+        for line in p.stdout:
+            if self.stop_flag.is_set():
+                p.kill()
+                break
+            if line.startswith(b"frame="):
+                try:
+                    done = int(line[6:])
+                    self.progress(label, done, len(new))
+                except ValueError:
+                    pass
+        p.wait()
+        t.join(5)
+        done = len(new)
+        err = (err_buf[0] if err_buf else b"").decode(errors="replace").strip()
+        if p.returncode != 0 or self.stop_flag.is_set():
+            if os.path.exists(seg_path):
+                os.remove(seg_path)
+            if self.stop_flag.is_set():
+                self.log(f"{label}: stopped")
+            else:
+                self.log(f"{label}: ffmpeg failed: {err[-400:]}")
+                if self.cfg["encoder"] == "nvenc_hevc":
+                    self.log("Tip: if NVENC keeps failing, switch the encoder to x265 in Settings.")
+            return False
+
+        st["segments"].append(seg_name)
+        st["frames"] += done
+        st["last_ts"] = new_ts[done - 1]
+        st["encoder"], st["fps"] = enc_sig, self.cfg["fps"]
+        if not self.join(it, st):
+            st["segments"].pop()
+            os.remove(seg_path)
+            return False
+        # keep the number of pieces small: fold everything into one base piece
+        if len(st["segments"]) >= 20:
+            base = f"base_{int(time.time())}.mp4"
+            shutil.copyfile(it.video, os.path.join(segdir, base))
+            for s in st["segments"]:
+                try:
+                    os.remove(os.path.join(segdir, s))
+                except OSError:
+                    pass
+            st["segments"] = [base]
+        it.save_state(st)
+        mb = os.path.getsize(it.video) / 1048576
+        self.log(f"{label}: done, {st['frames']} frames, {mb:.1f} MB -> {it.video}")
+        return True
+
+    def join(self, it, st):
+        segdir = os.path.join(it.out, "segments")
+        lst = os.path.join(segdir, "list.txt")
+        with open(lst, "w", encoding="utf-8") as f:
+            for s in st["segments"]:
+                f.write("file '" + os.path.join(segdir, s).replace("'", "'\\''") + "'\n")
+        tmp = it.video + ".tmp.mp4"
+        p = self.run(["-f", "concat", "-safe", "0", "-i", lst, "-c", "copy",
+                      "-movflags", "+faststart", tmp])
+        _, err = p.communicate()
+        if p.returncode != 0:
+            self.log(f"{it.typ}: joining failed: {err.decode(errors='replace')[-400:]}")
+            return False
+        for attempt in range(5):
+            try:
+                os.replace(tmp, it.video)
+                return True
+            except PermissionError:
+                time.sleep(2)
+        self.log(f"{it.typ}: video is open in a player, saved as {tmp} instead. Close the player and update again.")
+        return True
+
+
+# ---------------------------------------------------------------- headless
+def headless_update_all():
+    cfg = load_config()
+    logp = os.path.join(cfg["output_root"], "timelapse_log.txt")
+    os.makedirs(cfg["output_root"], exist_ok=True)
+
+    def log(m):
+        with open(logp, "a", encoding="utf-8") as f:
+            f.write(f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S}  {m}\n")
+    b = Builder(cfg, log, lambda *a: None, threading.Event())
+    for it in scan_types(cfg):
+        b.update(it)
+
+
+# ---------------------------------------------------------------- GUI
+def run_gui():
+    import tkinter as tk
+    from tkinter import ttk, messagebox
+
+    cfg = load_config()
+    root = tk.Tk()
+    root.title("GOES Time-lapse Maker")
+    root.geometry("1150x720")
+    msgs = queue.Queue()
+    stop_flag = threading.Event()
+    busy = {"on": False}
+    types = {}
+
+    top = ttk.Frame(root, padding=6)
+    top.pack(fill="x")
+    fps_v = tk.IntVar(value=cfg["fps"])
+    q_v = tk.IntVar(value=cfg["quality"])
+    enc_v = tk.StringVar(value=cfg["encoder"])
+    auto_v = tk.BooleanVar(value=cfg["auto_update"])
+    mins_v = tk.IntVar(value=cfg["auto_minutes"])
+    ttk.Label(top, text="FPS").pack(side="left")
+    ttk.Spinbox(top, from_=1, to=60, width=4, textvariable=fps_v).pack(side="left", padx=(2, 10))
+    ttk.Label(top, text="Encoder").pack(side="left")
+    ttk.Combobox(top, values=["nvenc_hevc", "x265", "x264"], width=11, state="readonly",
+                 textvariable=enc_v).pack(side="left", padx=(2, 10))
+    ttk.Label(top, text="Quality (lower = better)").pack(side="left")
+    ttk.Spinbox(top, from_=10, to=40, width=4, textvariable=q_v).pack(side="left", padx=(2, 10))
+    ttk.Checkbutton(top, text="Auto-update every", variable=auto_v).pack(side="left")
+    ttk.Spinbox(top, from_=5, to=1440, width=5, textvariable=mins_v).pack(side="left", padx=2)
+    ttk.Label(top, text="min").pack(side="left")
+
+    top2 = ttk.Frame(root, padding=(6, 0, 6, 6))
+    top2.pack(fill="x")
+    stamp_v = tk.BooleanVar(value=cfg["stamp"])
+    spos_v = tk.StringVar(value=cfg["stamp_pos"])
+    sx_v = tk.IntVar(value=cfg["stamp_x"])
+    sy_v = tk.IntVar(value=cfg["stamp_y"])
+    ssize_v = tk.IntVar(value=cfg["stamp_size"])
+    scol_v = tk.StringVar(value=cfg["stamp_color"])
+    ttk.Checkbutton(top2, text="Date/time stamp", variable=stamp_v).pack(side="left")
+    ttk.Combobox(top2, values=list(STAMP_POSITIONS), width=13, state="readonly",
+                 textvariable=spos_v).pack(side="left", padx=(2, 10))
+    ttk.Label(top2, text="X").pack(side="left")
+    ttk.Spinbox(top2, from_=0, to=20000, width=6, textvariable=sx_v).pack(side="left", padx=(2, 6))
+    ttk.Label(top2, text="Y").pack(side="left")
+    ttk.Spinbox(top2, from_=0, to=20000, width=6, textvariable=sy_v).pack(side="left", padx=(2, 10))
+    ttk.Label(top2, text="Text size (0 = auto)").pack(side="left")
+    ttk.Spinbox(top2, from_=0, to=500, width=5, textvariable=ssize_v).pack(side="left", padx=(2, 10))
+    ttk.Label(top2, text="Color").pack(side="left")
+    ttk.Combobox(top2, values=["white", "yellow", "cyan", "lime", "orange", "red", "black"], width=8,
+                 textvariable=scol_v).pack(side="left", padx=2)
+    ttk.Label(top2, text="(X/Y are used with \"Custom X/Y\", in pixels from the top-left corner)").pack(
+        side="left", padx=8)
+
+    btns = ttk.Frame(root, padding=(6, 0))
+    btns.pack(fill="x")
+
+    cols = ("sat", "view", "type", "images", "video", "new", "size")
+    heads = ("Satellite", "View", "Image type", "Images", "In video", "New", "Video size")
+    widths = (80, 110, 380, 70, 70, 60, 90)
+    mid = ttk.Frame(root, padding=6)
+    mid.pack(fill="both", expand=True)
+    tree = ttk.Treeview(mid, columns=cols, show="headings", selectmode="extended")
+    for c, h, w in zip(cols, heads, widths):
+        tree.heading(c, text=h)
+        tree.column(c, width=w, anchor="w" if c in ("sat", "view", "type") else "e")
+    sb = ttk.Scrollbar(mid, orient="vertical", command=tree.yview)
+    tree.configure(yscrollcommand=sb.set)
+    tree.pack(side="left", fill="both", expand=True)
+    sb.pack(side="right", fill="y")
+
+    bottom = ttk.Frame(root, padding=6)
+    bottom.pack(fill="x")
+    status_v = tk.StringVar(value="Ready")
+    ttk.Label(bottom, textvariable=status_v).pack(anchor="w")
+    pbar = ttk.Progressbar(bottom, mode="determinate")
+    pbar.pack(fill="x", pady=3)
+    logbox = tk.Text(bottom, height=9, state="disabled", wrap="word")
+    logbox.pack(fill="x")
+
+    def cur_cfg():
+        cfg.update(fps=int(fps_v.get()), quality=int(q_v.get()), encoder=enc_v.get(),
+                   auto_update=bool(auto_v.get()), auto_minutes=max(5, int(mins_v.get())),
+                   stamp=bool(stamp_v.get()), stamp_pos=spos_v.get(), stamp_x=int(sx_v.get()),
+                   stamp_y=int(sy_v.get()), stamp_size=int(ssize_v.get()),
+                   stamp_color=scol_v.get().strip() or "white")
+        save_config(cfg)
+        return cfg
+
+    def log(m):
+        msgs.put(("log", f"{datetime.datetime.now():%H:%M:%S}  {m}"))
+
+    def progress(label, done, total):
+        msgs.put(("prog", label, done, total))
+
+    def refresh():
+        tree.delete(*tree.get_children())
+        types.clear()
+        for it in scan_types(cur_cfg()):
+            st = it.state()
+            imgs = it.images()
+            n_new = sum(1 for ts, _ in imgs if ts > st["last_ts"])
+            size = f"{os.path.getsize(it.video) / 1048576:.1f} MB" if os.path.exists(it.video) else ""
+            types[it.key] = it
+            tree.insert("", "end", iid=it.key,
+                        values=(it.sat, it.view, it.typ, len(imgs), st["frames"], n_new, size))
+        status_v.set(f"{len(types)} image types found. Videos go to {cfg['output_root']}")
+
+    def start(items, rebuild=False):
+        if busy["on"]:
+            messagebox.showinfo("Busy", "A build is already running.")
+            return
+        if not items:
+            messagebox.showinfo("Nothing selected", "Select one or more image types first.")
+            return
+        c = cur_cfg()
+        busy["on"] = True
+        stop_flag.clear()
+
+        def work():
+            b = Builder(c, log, progress, stop_flag)
+            for i, it in enumerate(items, 1):
+                if stop_flag.is_set():
+                    break
+                msgs.put(("status", f"[{i}/{len(items)}] {it.sat} / {it.view} / {it.typ}"))
+                try:
+                    b.update(it, rebuild)
+                except Exception as e:
+                    log(f"{it.typ}: error {e}")
+            msgs.put(("done",))
+        threading.Thread(target=work, daemon=True).start()
+
+    def selected():
+        return [types[k] for k in tree.selection() if k in types]
+
+    def open_sel(folder=False):
+        for it in selected()[:1]:
+            path = it.out if folder else it.video
+            if os.path.exists(path):
+                os.startfile(path)
+            else:
+                messagebox.showinfo("Not built yet", "Build this type first.")
+
+    def rebuild_sel():
+        items = selected()
+        if items and messagebox.askyesno("Rebuild", f"Re-encode {len(items)} video(s) from scratch?"):
+            start(items, rebuild=True)
+
+    for text, fn in [("Refresh list", refresh),
+                     ("Build / update selected", lambda: start(selected())),
+                     ("Build / update ALL", lambda: start(list(types.values()))),
+                     ("Rebuild selected from scratch", rebuild_sel),
+                     ("Stop", stop_flag.set),
+                     ("Play video", lambda: open_sel(False)),
+                     ("Open folder", lambda: open_sel(True))]:
+        ttk.Button(btns, text=text, command=fn).pack(side="left", padx=3)
+    tree.bind("<Double-1>", lambda e: open_sel(False))
+
+    next_auto = {"t": time.time() + 60}
+
+    def pump():
+        try:
+            while True:
+                m = msgs.get_nowait()
+                if m[0] == "log":
+                    logbox.configure(state="normal")
+                    logbox.insert("end", m[1] + "\n")
+                    logbox.see("end")
+                    logbox.configure(state="disabled")
+                elif m[0] == "prog":
+                    pbar["maximum"] = m[3]
+                    pbar["value"] = m[2]
+                    status_v.set(f"{m[1]}: {m[2]}/{m[3]} images")
+                elif m[0] == "status":
+                    status_v.set(m[1])
+                elif m[0] == "done":
+                    busy["on"] = False
+                    pbar["value"] = 0
+                    refresh()
+                    status_v.set("Finished. " + status_v.get())
+        except queue.Empty:
+            pass
+        if auto_v.get() and not busy["on"] and time.time() >= next_auto["t"]:
+            next_auto["t"] = time.time() + max(5, int(mins_v.get() or 30)) * 60
+            refresh()
+            log("Auto-update started")
+            start(list(types.values()))
+        root.after(300, pump)
+
+    refresh()
+    if not find_ffmpeg(cfg):
+        log("ffmpeg not found. Install it with:  winget install Gyan.FFmpeg")
+    else:
+        log(f"Using ffmpeg: {find_ffmpeg(cfg)}")
+    root.after(300, pump)
+    root.protocol("WM_DELETE_WINDOW", lambda: (stop_flag.set(), cur_cfg(), root.destroy()))
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    if "--update-all" in sys.argv:
+        headless_update_all()
+    else:
+        run_gui()
