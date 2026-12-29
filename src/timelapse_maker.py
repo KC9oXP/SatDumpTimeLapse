@@ -12,7 +12,7 @@ Run with no arguments for the window, or:
 """
 import json, os, re, shutil, struct, subprocess, sys, threading, time, queue, datetime, glob
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 WINDOWS = os.name == "nt"
 FROZEN = bool(getattr(sys, "frozen", False))
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if FROZEN else __file__))
@@ -54,6 +54,9 @@ DEFAULTS = {
     "stamp_size": 0,              # font size in pixels, 0 = automatic (image height / 35)
     "stamp_color": "white",
     "stamp_font": "",             # font file, "" = pick one automatically
+    "delete_photos": False,       # delete photos once they are in the video
+    "delete_days": 0,             # days to keep a photo after it was added to the video, 0 = right away
+    "delete_min_age_hours": 2,    # never delete newer photos: SatDump still reads them for composites
 }
 TS_RE = re.compile(r"_(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})Z", re.I)
 CREATE_NO_WINDOW = 0x08000000 if WINDOWS else 0
@@ -193,8 +196,35 @@ class ImageType:
                     return json.load(f)
             except Exception:
                 pass
+        return self.new_state()
+
+    @staticmethod
+    def new_state():
+        # in_video: timestamp -> when it was added, for photos known to be in the video and not deleted
         return {"last_ts": "", "frames": 0, "segments": [], "width": 0, "height": 0,
-                "encoder": "", "fps": 0, "first_ts": ""}
+                "encoder": "", "fps": 0, "first_ts": "", "in_video": {}, "deleted": 0}
+
+    def photos_gone(self, st):
+        """True if the video holds photos that are no longer on disk, so it can't be rebuilt."""
+        have = sum(1 for ts in self.imgs if ts <= st["last_ts"])
+        return (st.get("deleted", 0) > 0 or st["frames"] > have
+                or any(ts not in self.imgs for ts in st.get("in_video", ())))
+
+    def same_files(self, path):
+        """Other names of this photo: the fork hard-links each photo to GOES/_raw/IMAGES|L2/<sat>/<view>/<time>/.
+        The disk space is only freed when every name is gone."""
+        info = os.stat(path)
+        m = TS_RE.search(os.path.basename(path))
+        if info.st_nlink < 2 or not m:
+            return []
+        folder = "{}_{}-{}-{}".format(*m.groups())
+        out = []
+        for kind in ("IMAGES", "L2"):
+            d = os.path.join(self.cfg["source_root"], "_raw", kind, self.sat, self.view, folder)
+            if os.path.isdir(d):
+                out += [f.path for f in os.scandir(d)
+                        if f.is_file() and os.path.samefile(f.path, path) and f.path != path]
+        return out
 
     def save_state(self, st):
         os.makedirs(self.out, exist_ok=True)
@@ -309,6 +339,12 @@ def scan_types(cfg):
                                 _add(index, cfg, sat.name, view.name, typ.name, ts, f, now)
     if cfg.get("legacy_scan"):
         scan_legacy(cfg, index, now)
+    # videos whose photos have all been deleted stay in the list
+    for sat in _subdirs(cfg["output_root"]):
+        for view in _subdirs(sat.path):
+            for typ in _subdirs(view.path):
+                if os.path.exists(os.path.join(typ.path, "state.json")):
+                    index.setdefault((sat.name, view.name, typ.name), {})
     return [ImageType(cfg, s, v, t, imgs) for (s, v, t), imgs in sorted(index.items())]
 
 
@@ -352,6 +388,17 @@ def stamp_sig(cfg):
                                        cfg["stamp_size"], cfg["stamp_color"])
 
 
+def settings_from_sig(cfg, st):
+    """The settings a video was started with, read back from its saved state."""
+    old = dict(cfg)
+    enc, quality, *stamp = st["encoder"].split(":")
+    old.update(encoder=enc, quality=int(quality), fps=st["fps"], stamp=stamp[:1] == ["stamp"])
+    if old["stamp"]:
+        old.update(stamp_pos=stamp[1], stamp_x=int(stamp[2]), stamp_y=int(stamp[3]),
+                   stamp_size=int(stamp[4]), stamp_color=":".join(stamp[5:]))
+    return old
+
+
 def stamp_filter(cfg, height, font):
     """drawtext filter that prints each frame's timestamp (from its file name)."""
     size = int(cfg.get("stamp_size") or 0) or max(16, height // 35)
@@ -377,29 +424,106 @@ class Builder:
                                 stdin=stdin, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                 env=child_env(), creationflags=CREATE_NO_WINDOW)
 
+    def count_frames(self, path):
+        """Number of frames in a video (reads the file, doesn't decode it), or None if it can't be read."""
+        try:
+            p = subprocess.run([self.ffmpeg, "-hide_banner", "-loglevel", "error", "-i", path, "-map", "0:v:0",
+                                "-c", "copy", "-f", "framecrc", "-"],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
+                               env=child_env(), creationflags=CREATE_NO_WINDOW)
+        except OSError:
+            return None
+        if p.returncode != 0 or p.stderr.strip():
+            return None
+        return sum(1 for line in p.stdout.splitlines() if line and not line.startswith("#"))    # one per frame
+
+    def delete_photos(self, it, st):
+        """Delete photos that are in the video, if that is turned on and they have been kept long enough."""
+        cfg = self.cfg
+        if not cfg.get("delete_photos") or self.stop_flag.is_set():
+            return
+        now = time.time()
+        added_before = now - max(0, int(cfg.get("delete_days", 0))) * 86400
+        saved_before = now - max(0, float(cfg.get("delete_min_age_hours", 2))) * 3600
+        due = []
+        for ts, added in st["in_video"].items():
+            if added <= added_before and ts in it.imgs:
+                try:
+                    if os.path.getmtime(it.imgs[ts]) <= saved_before:
+                        due.append(ts)
+                except OSError:
+                    pass
+        if not due:
+            return
+        # make sure the finished video really holds every frame before anything is deleted
+        if self.count_frames(it.video) != st["frames"]:
+            if not self.join(it, st) or self.count_frames(it.video) != st["frames"]:
+                self.log(f"{it.typ}: the video doesn't have the expected {st['frames']} frames, "
+                         "so no photos were deleted")
+                return
+        n = size = failed = 0
+        for ts in due:
+            if self.stop_flag.is_set() or not cfg.get("delete_photos"):
+                break
+            path = it.imgs[ts]
+            try:
+                bytes_ = os.path.getsize(path)
+                for other in it.same_files(path):
+                    os.remove(other)
+                os.remove(path)
+            except OSError:
+                failed += 1         # in use or protected: tried again next time
+                continue
+            del st["in_video"][ts], it.imgs[ts]
+            st["deleted"] = st.get("deleted", 0) + 1
+            n += 1
+            size += bytes_
+        it.save_state(st)
+        self.log(f"{it.sat} / {it.view} / {it.typ}: deleted {n} photo(s) that are in the video, "
+                 f"{size / 1048576:.1f} MB" + (f" ({failed} could not be deleted)" if failed else ""))
+
     def update(self, it, rebuild=False):
         if not self.ffmpeg:
             self.log(FFMPEG_HELP)
             return False
-        font = find_font(self.cfg) if self.cfg.get("stamp") else None
-        if self.cfg.get("stamp") and not font:
-            self.log("No font found for the date/time stamp. Set stamp_font in " + CONFIG_PATH)
-            return False
+        cfg = self.cfg
         st = it.state()
-        enc_sig = f"{self.cfg['encoder']}:{self.cfg['quality']}:{stamp_sig(self.cfg)}"
-        if st["segments"] and (st["encoder"] != enc_sig or st["fps"] != self.cfg["fps"]):
+        enc_sig = f"{cfg['encoder']}:{cfg['quality']}:{stamp_sig(cfg)}"
+        changed = bool(st["segments"]) and (st["encoder"] != enc_sig or st["fps"] != cfg["fps"])
+        if (changed or rebuild) and it.photos_gone(st):
+            # a rebuild would lose every frame whose photo is gone
+            if rebuild or any(ts > st["last_ts"] for ts in it.imgs):
+                self.log(f"{it.typ}: some photos in this video are gone, so it can't be rebuilt. "
+                         "Keeping it, with the settings it was made with")
+            rebuild = False
+            if changed:
+                cfg = settings_from_sig(cfg, st)
+                enc_sig = st["encoder"]
+        elif changed:
             self.log(f"{it.typ}: encoder/fps/stamp settings changed, rebuilding from scratch")
             rebuild = True
+        font = find_font(cfg) if cfg.get("stamp") else None
+        if cfg.get("stamp") and not font:
+            self.log("No font found for the date/time stamp. Set stamp_font in " + CONFIG_PATH)
+            return False
         if rebuild:
+            st = it.new_state()
+            it.save_state(st)
             shutil.rmtree(os.path.join(it.out, "segments"), ignore_errors=True)
-            st = {"last_ts": "", "frames": 0, "segments": [], "width": 0, "height": 0,
-                  "encoder": "", "fps": 0, "first_ts": ""}
+        if "in_video" not in st:
+            # video from before v1.2.0: its photos are known only if the counts match
+            old = [ts for ts in it.imgs if ts <= st["last_ts"]]
+            st["in_video"] = {ts: int(time.time()) for ts in old} if len(old) == st["frames"] else {}
+            if old and not st["in_video"]:
+                self.log(f"{it.typ}: can't tell which older photos are in the video, so they will be kept")
+            it.save_state(st)
         imgs = it.images()
         new = [p for ts, p in imgs if ts > st["last_ts"]]
         new_ts = [ts for ts, p in imgs if ts > st["last_ts"]]
         label = f"{it.sat} / {it.view} / {it.typ}"
         if not new:
             self.log(f"{label}: up to date ({st['frames']} frames)")
+            self.delete_photos(it, st)
             return True
         if not st["width"]:
             sz = png_size(new[0])
@@ -415,22 +539,22 @@ class Builder:
         os.makedirs(segdir, exist_ok=True)
         seg_name = f"seg_{int(time.time())}_{len(st['segments']):04d}.mp4"
         seg_path = os.path.join(segdir, seg_name)
-        fps = self.cfg["fps"]
+        fps = cfg["fps"]
         vf = f"scale={w}:{h}:flags=lanczos"
-        if self.cfg.get("stamp"):
+        if cfg.get("stamp"):
             # one sendcmd line per frame swaps in that image's time (taken from its file name)
             cmdf = os.path.join(segdir, f"stamp_{seg_name}.txt")
             with open(cmdf, "w", encoding="utf-8") as f:
                 for i, ts in enumerate(new_ts):
                     t0 = 0.0 if i == 0 else (i - 0.5) / fps
                     f.write(f"{t0:.6f} drawtext reinit 'text={ts[:10]} {ts[11:13]}\\:{ts[14:16]}\\:{ts[17:19]} UTC';\n")
-            vf += ",sendcmd=f='" + ffpath(cmdf) + "'," + stamp_filter(self.cfg, h, font)
+            vf += ",sendcmd=f='" + ffpath(cmdf) + "'," + stamp_filter(cfg, h, font)
         vf += ",format=yuv420p"
-        split = self.cfg["encoder"] == "nvenc_hevc" and self.cfg.get("nvenc_split", True)
+        split = cfg["encoder"] == "nvenc_hevc" and cfg.get("nvenc_split", True)
         for attempt in (1, 2):
             args = ["-threads", "0", "-f", "image2pipe", "-framerate", str(fps), "-c:v", "png", "-i", "-",
                     "-filter_threads", str(os.cpu_count() or 4), "-vf", vf, "-r", str(fps)] \
-                + encoder_args(self.cfg, split) + [seg_path]
+                + encoder_args(cfg, split) + [seg_path]
             p = self.run(args, stdin=subprocess.PIPE)
             err_buf = []
             t = threading.Thread(target=lambda: err_buf.append(p.stderr.read()), daemon=True)
@@ -456,7 +580,7 @@ class Builder:
                 self.cfg["nvenc_split"] = False
                 continue
             break
-        if self.cfg.get("stamp"):
+        if cfg.get("stamp"):
             try:
                 os.remove(cmdf)
             except OSError:
@@ -469,35 +593,50 @@ class Builder:
                 self.log(f"{label}: stopped")
             else:
                 self.log(f"{label}: ffmpeg failed: {err[-400:]}")
-                if self.cfg["encoder"] == "nvenc_hevc":
+                if cfg["encoder"] == "nvenc_hevc":
                     self.log("Tip: if NVENC keeps failing, switch the encoder to x265 in Settings.")
             return False
 
+        # a damaged photo can be skipped by ffmpeg, so check before calling this batch "in the video"
+        frames = self.count_frames(seg_path)
+        if err or frames != done:
+            self.log(f"{label}: ffmpeg had a problem with a photo, so this batch of {done} will not be deleted"
+                     + (f": {err[-200:]}" if err else ""))
+        else:
+            st["in_video"].update((ts, int(time.time())) for ts in new_ts)
         st["segments"].append(seg_name)
-        st["frames"] += done
+        st["frames"] += done if frames is None else frames
         st["last_ts"] = new_ts[done - 1]
-        st["encoder"], st["fps"] = enc_sig, self.cfg["fps"]
-        if not self.join(it, st):
+        st["encoder"], st["fps"] = enc_sig, cfg["fps"]
+        result = self.join(it, st)
+        if not result:
             st["segments"].pop()
             os.remove(seg_path)
             return False
         # keep the number of pieces small: fold everything into one base piece
         if len(st["segments"]) >= 20:
             base = f"base_{int(time.time())}.mp4"
-            shutil.copyfile(it.video, os.path.join(segdir, base))
-            for s in st["segments"]:
+            shutil.copyfile(result, os.path.join(segdir, base))
+            old_segments, st["segments"] = st["segments"], [base]
+            it.save_state(st)
+            for s in old_segments:
                 try:
                     os.remove(os.path.join(segdir, s))
                 except OSError:
                     pass
-            st["segments"] = [base]
         it.save_state(st)
-        mb = os.path.getsize(it.video) / 1048576
-        self.log(f"{label}: done, {st['frames']} frames, {mb:.1f} MB -> {it.video}")
+        mb = os.path.getsize(result) / 1048576
+        self.log(f"{label}: done, {st['frames']} frames, {mb:.1f} MB -> {result}")
+        self.delete_photos(it, st)
         return True
 
     def join(self, it, st):
+        """Join the pieces into the finished video. Returns its path, or None if that failed."""
         segdir = os.path.join(it.out, "segments")
+        missing = [s for s in st["segments"] if not os.path.exists(os.path.join(segdir, s))]
+        if missing:
+            self.log(f"{it.typ}: {len(missing)} piece(s) of the video are missing from {segdir}")
+            return None
         lst = os.path.join(segdir, "list.txt")
         with open(lst, "w", encoding="utf-8") as f:
             for s in st["segments"]:
@@ -508,15 +647,15 @@ class Builder:
         _, err = p.communicate()
         if p.returncode != 0:
             self.log(f"{it.typ}: joining failed: {err.decode(errors='replace')[-400:]}")
-            return False
+            return None
         for attempt in range(5):
             try:
                 os.replace(tmp, it.video)
-                return True
+                return it.video
             except PermissionError:
                 time.sleep(2)
         self.log(f"{it.typ}: video is open in a player, saved as {tmp} instead. Close the player and update again.")
-        return True
+        return tmp
 
 
 # ---------------------------------------------------------------- headless
@@ -630,6 +769,34 @@ def run_gui():
     folder_field("", leg_v)
     folder_field("Videos to", out_v)
 
+    top4 = ttk.Frame(root, padding=(6, 0, 6, 6))
+    top4.pack(fill="x")
+    del_v = tk.BooleanVar(value=cfg["delete_photos"])
+    choices = {"Right away": 0, **{f"After {d} day" + "s" * (d > 1): d for d in (1, 2, 3, 7, 14, 30, 60, 90)}}
+    days = max(0, int(cfg["delete_days"]))
+    if days not in choices.values():
+        choices[f"After {days} days"] = days
+    when_v = tk.StringVar(value=next(k for k, d in choices.items() if d == days))
+
+    def delete_clicked():
+        if del_v.get():
+            del_v.set(False)        # stays off until confirmed, an auto-update can run meanwhile
+            del_v.set(messagebox.askyesno(
+                "Delete photos", "Photos that are in a video will be permanently deleted, including the copy in "
+                "SatDump's _raw folder. This also applies to photos already in your videos.\n\n"
+                "Without its photos, a video can't be rebuilt with other settings.\n\n"
+                f"When: {when_v.get().lower()}\n\nTurn this on?", icon="warning", default="no"))
+        cur_cfg()
+    ttk.Checkbutton(top4, text="Delete photos after they are added to a video", variable=del_v,
+                    command=delete_clicked).pack(side="left")
+    when = ttk.Combobox(top4, values=list(choices), width=14, state="readonly", textvariable=when_v)
+    when.pack(side="left", padx=(6, 2))
+    when.bind("<<ComboboxSelected>>", lambda e: cur_cfg())
+    for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):     # scrolling must not change this one
+        when.bind(ev, lambda e: "break")
+    ttk.Label(top4, text="(photos SatDump saved in the last {:g} hours are always kept)".format(
+        cfg["delete_min_age_hours"])).pack(side="left", padx=8)
+
     btns = ttk.Frame(root, padding=(6, 0))
     btns.pack(fill="x")
 
@@ -663,7 +830,8 @@ def run_gui():
                    stamp_y=int(sy_v.get()), stamp_size=int(ssize_v.get()),
                    stamp_color=scol_v.get().strip() or "white",
                    source_root=src_v.get(), legacy_root=leg_v.get(), output_root=out_v.get(),
-                   legacy_scan=bool(legon_v.get()), parallel_jobs=max(1, min(8, int(par_v.get()))))
+                   legacy_scan=bool(legon_v.get()), delete_photos=bool(del_v.get()),
+                   delete_days=choices[when_v.get()], parallel_jobs=max(1, min(8, int(par_v.get()))))
         save_config(cfg)
         return cfg
 

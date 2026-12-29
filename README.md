@@ -48,10 +48,26 @@ Old file names map to the same type names (`abi_rgb_ABI_False_Color_map.png` -> 
   or **Custom X/Y** for an exact spot in pixels from the top-left. Text size 0 = automatic; color is any
   ffmpeg color name or hex like `#FFCC00`.
 
+- **Delete photos after they are added to a video** (off by default): pick **Right away** or a number of days.
+  See below.
+
 Changing encoder, quality, FPS or stamp settings rebuilds a video from scratch the next time it is updated.
 
 Settings are kept in `%APPDATA%\SatDumpTimeLapse\config.json` on Windows and
 `~/.config/satdump-timelapse/config.json` on Linux.
+
+## Deleting photos
+Photos are deleted permanently, during an update (a build, an auto-update or `--update-all`).
+- Only photos that are known to be in the video are deleted, and only after the finished video has been checked
+  to hold every frame. Photos that arrived too late for the video, or that ffmpeg had a problem with, are kept.
+- The days count from when the photo was added to the video. For videos made before v1.2.0, they count from the
+  first update with v1.2.0.
+- The hard-linked copy in SatDump's `GOES\_raw` folder is deleted too, otherwise no disk space would be freed.
+  SatDump can't reprocess those images afterwards.
+- Photos SatDump saved in the last 2 hours are always kept, because SatDump still uses them to make composites
+  (`delete_min_age_hours` in `config.json`).
+- A video whose photos are gone can't be rebuilt. If you change encoder, quality, FPS or stamp settings, it keeps
+  growing with the settings it was made with. To start a new one, move its folder somewhere else.
 
 ## Speed
 - Images are fed to ffmpeg through a pipe and decoded on all CPU cores.
