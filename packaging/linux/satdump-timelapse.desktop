@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=GOES Time-lapse Maker
+Comment=Make time-lapse videos from SatDump GOES images
+Exec=satdump-timelapse
+Icon=satdump-timelapse
+Terminal=false
+Categories=AudioVideo;Video;HamRadio;

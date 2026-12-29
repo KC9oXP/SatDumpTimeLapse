@@ -1,21 +1,42 @@
 """
 GOES Time-lapse Maker
-Builds one compressed video per image type from E:\\Z_Satdump\\Live Output\\GOES\\<sat>\\<view>\\<type>\\
+Builds one compressed video per image type from <Live Output>/GOES/<sat>/<view>/<type>/
 at the original image resolution, sorted by the timestamp in each file name.
 Videos are updated incrementally: only new images are encoded, then the pieces are joined
 without re-encoding.
 
-Run with no arguments for the window, or:  pythonw timelapse_maker.py --update-all   (no window)
+Run with no arguments for the window, or:
+  --update-all   update every video without a window
+  --self-test    open the window, close it again and exit (used to check the packages)
+  --version      print the version
 """
 import json, os, re, shutil, struct, subprocess, sys, threading, time, queue, datetime, glob
 
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
-CONFIG_PATH = os.path.join(APP_DIR, "config.json")
+VERSION = "1.1.0"
+WINDOWS = os.name == "nt"
+FROZEN = bool(getattr(sys, "frozen", False))
+APP_DIR = os.path.dirname(os.path.abspath(sys.executable if FROZEN else __file__))
+RES_DIR = getattr(sys, "_MEIPASS", APP_DIR)
+
+
+def config_dir():
+    """Settings live in the user's profile, or beside the app when portable.txt is there."""
+    if os.path.exists(os.path.join(APP_DIR, "portable.txt")):
+        return APP_DIR
+    if WINDOWS:
+        return os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "SatDumpTimeLapse")
+    return os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                        "satdump-timelapse")
+
+
+CONFIG_PATH = os.path.join(config_dir(), "config.json")
+OLD_CONFIG_PATH = os.path.join(APP_DIR, "config.json")      # where v1.0.0 kept it
+READ_ONLY = "--self-test" in sys.argv                       # the self-test never touches settings
 DEFAULTS = {
-    "source_root": r"E:\Z_Satdump\Live Output\GOES",
-    "output_root": r"E:\Z_Satdump\Timelapses",
+    "source_root": "",
+    "output_root": os.path.join(os.path.expanduser("~"), "Videos", "GOES Timelapses"),
     "legacy_scan": True,          # also read the old stock-SatDump layout (session\IMAGES\sat\view\time\)
-    "legacy_root": r"E:\Z_Satdump\Live Output",
+    "legacy_root": "",
     "skip_folders": ["EMWIN", "NWS Charts", "Admin Messages", "_raw"],
     "fps": 15,
     "encoder": "nvenc_hevc",      # nvenc_hevc | x265 | x264
@@ -32,26 +53,75 @@ DEFAULTS = {
     "stamp_y": 20,                # pixels from the top (Custom X/Y only)
     "stamp_size": 0,              # font size in pixels, 0 = automatic (image height / 35)
     "stamp_color": "white",
-    "stamp_font": r"C:\Windows\Fonts\arial.ttf",
+    "stamp_font": "",             # font file, "" = pick one automatically
 }
 TS_RE = re.compile(r"_(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})Z", re.I)
-CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+CREATE_NO_WINDOW = 0x08000000 if WINDOWS else 0
 
 
 def load_config():
     cfg = dict(DEFAULTS)
-    if os.path.exists(CONFIG_PATH):
-        try:
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                cfg.update(json.load(f))
-        except Exception:
-            pass
+    for path in (CONFIG_PATH, OLD_CONFIG_PATH):
+        if not READ_ONLY and os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    cfg.update(json.load(f))
+                break
+            except Exception:
+                pass
     return cfg
 
 
 def save_config(cfg):
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+    if READ_ONLY:
+        return
+    os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2)
+    os.replace(tmp, CONFIG_PATH)
+
+
+def child_env():
+    """Environment for other programs. A packaged Linux build points LD_LIBRARY_PATH at its own
+    libraries, which would break the system ffmpeg and video player."""
+    env = dict(os.environ)
+    if FROZEN and not WINDOWS:
+        orig = env.pop("LD_LIBRARY_PATH_ORIG", None)
+        env.pop("LD_LIBRARY_PATH", None)
+        if orig:
+            env["LD_LIBRARY_PATH"] = orig
+    return env
+
+
+def open_path(path):
+    """Open a file or folder with the system's default program."""
+    if WINDOWS:
+        os.startfile(path)
+    else:
+        subprocess.Popen(["xdg-open", path], env=child_env(), stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+
+
+def find_font(cfg):
+    fonts = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+    for p in (cfg.get("stamp_font"),
+              os.path.join(fonts, "arial.ttf"), os.path.join(fonts, "segoeui.ttf"),
+              "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+              "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+              "/usr/share/fonts/TTF/DejaVuSans.ttf",
+              "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"):
+        if p and os.path.exists(p):
+            return p
+    if not WINDOWS:
+        try:
+            p = subprocess.run(["fc-match", "-f", "%{file}", "sans"], env=child_env(),
+                               capture_output=True, text=True, timeout=10).stdout.strip()
+            if os.path.exists(p):
+                return p
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None
 
 
 def find_ffmpeg(cfg):
@@ -64,8 +134,24 @@ def find_ffmpeg(cfg):
     hits = glob.glob(os.path.join(pk, "Gyan.FFmpeg*", "*", "bin", "ffmpeg.exe"))
     if hits:
         return sorted(hits)[-1]
-    local = os.path.join(APP_DIR, "ffmpeg.exe")
+    local = os.path.join(APP_DIR, "ffmpeg.exe" if WINDOWS else "ffmpeg")
     return local if os.path.exists(local) else None
+
+
+FFMPEG_HELP = ("ffmpeg not found. Install it with:  winget install Gyan.FFmpeg" if WINDOWS else
+               "ffmpeg not found. Install it with your package manager, for example:  sudo apt install ffmpeg")
+
+
+def nvenc_works(ffmpeg):
+    """True if this PC can encode H.265 on an NVIDIA GPU."""
+    try:
+        return subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                               "color=black:s=640x480:d=0.2", "-c:v", "hevc_nvenc", "-f", "null", "-"],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, env=child_env(), timeout=30,
+                              creationflags=CREATE_NO_WINDOW).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def png_size(path):
@@ -266,7 +352,7 @@ def stamp_sig(cfg):
                                        cfg["stamp_size"], cfg["stamp_color"])
 
 
-def stamp_filter(cfg, height):
+def stamp_filter(cfg, height, font):
     """drawtext filter that prints each frame's timestamp (from its file name)."""
     size = int(cfg.get("stamp_size") or 0) or max(16, height // 35)
     margin = max(8, size // 2)
@@ -275,7 +361,6 @@ def stamp_filter(cfg, height):
         x, y = str(int(cfg.get("stamp_x", 20))), str(int(cfg.get("stamp_y", 20)))
     else:
         x, y = (s.format(m=margin) for s in pos)
-    font = cfg.get("stamp_font") or r"C:\Windows\Fonts\arial.ttf"
     font = ffpath(font)
     return (f"drawtext=fontfile='{font}':text='':x={x}:y={y}:fontsize={size}"
             f":fontcolor={cfg.get('stamp_color', 'white')}:box=1:boxcolor=black@0.5"
@@ -290,11 +375,15 @@ class Builder:
     def run(self, args, stdin=subprocess.DEVNULL):
         return subprocess.Popen([self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y"] + args,
                                 stdin=stdin, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                creationflags=CREATE_NO_WINDOW)
+                                env=child_env(), creationflags=CREATE_NO_WINDOW)
 
     def update(self, it, rebuild=False):
         if not self.ffmpeg:
-            self.log("ffmpeg not found. Install it with:  winget install Gyan.FFmpeg")
+            self.log(FFMPEG_HELP)
+            return False
+        font = find_font(self.cfg) if self.cfg.get("stamp") else None
+        if self.cfg.get("stamp") and not font:
+            self.log("No font found for the date/time stamp. Set stamp_font in " + CONFIG_PATH)
             return False
         st = it.state()
         enc_sig = f"{self.cfg['encoder']}:{self.cfg['quality']}:{stamp_sig(self.cfg)}"
@@ -335,7 +424,7 @@ class Builder:
                 for i, ts in enumerate(new_ts):
                     t0 = 0.0 if i == 0 else (i - 0.5) / fps
                     f.write(f"{t0:.6f} drawtext reinit 'text={ts[:10]} {ts[11:13]}\\:{ts[14:16]}\\:{ts[17:19]} UTC';\n")
-            vf += ",sendcmd=f='" + ffpath(cmdf) + "'," + stamp_filter(self.cfg, h)
+            vf += ",sendcmd=f='" + ffpath(cmdf) + "'," + stamp_filter(self.cfg, h, font)
         vf += ",format=yuv420p"
         split = self.cfg["encoder"] == "nvenc_hevc" and self.cfg.get("nvenc_split", True)
         for attempt in (1, 2):
@@ -464,9 +553,14 @@ def run_gui():
     import tkinter as tk
     from tkinter import ttk, messagebox
 
+    first_run = not os.path.exists(CONFIG_PATH) and not os.path.exists(OLD_CONFIG_PATH)
     cfg = load_config()
     root = tk.Tk()
-    root.title("GOES Time-lapse Maker")
+    root.title(f"GOES Time-lapse Maker {VERSION}")
+    try:
+        root.iconphoto(True, tk.PhotoImage(file=os.path.join(RES_DIR, "assets", "icon.png")))
+    except tk.TclError:
+        pass
     root.geometry("1150x720")
     msgs = queue.Queue()
     stop_flag = threading.Event()
@@ -527,7 +621,7 @@ def run_gui():
 
     def folder_field(label, var):
         ttk.Label(top3, text=label).pack(side="left")
-        ttk.Entry(top3, textvariable=var, width=30).pack(side="left", padx=2)
+        ttk.Entry(top3, textvariable=var, width=16).pack(side="left", padx=2, fill="x", expand=True)
         ttk.Button(top3, text="...", width=3,
                    command=lambda: var.set(filedialog.askdirectory(initialdir=var.get()) or var.get())
                    ).pack(side="left", padx=(0, 10))
@@ -624,7 +718,7 @@ def run_gui():
         for it in selected()[:1]:
             path = it.out if folder else it.video
             if os.path.exists(path):
-                os.startfile(path)
+                open_path(path)
             else:
                 messagebox.showinfo("Not built yet", "Build this type first.")
 
@@ -684,18 +778,52 @@ def run_gui():
             start(list(types.values()))
         root.after(300, pump)
 
+    def setup():
+        """First run: ask for the SatDump folder and pick an encoder this PC can use."""
+        ff = find_ffmpeg(cfg)
+        if ff and not nvenc_works(ff):
+            enc_v.set("x265")
+            log("No NVIDIA H.265 encoder found, using x265 (CPU).")
+        messagebox.showinfo("Welcome", "Pick the folder SatDump saves its live output in.\n\n"
+                            "It is the Live Processing Directory in SatDump's settings.")
+        d = filedialog.askdirectory(title="SatDump live output folder")
+        if d:
+            if os.path.basename(os.path.normpath(d)).upper() == "GOES":
+                src_v.set(d)
+                leg_v.set(os.path.dirname(os.path.normpath(d)))
+            else:
+                src_v.set(os.path.join(d, "GOES"))
+                leg_v.set(d)
+        refresh()
+
+    def offer_ffmpeg():
+        if messagebox.askyesno("ffmpeg is needed", "This app uses ffmpeg to make the videos, and it is not "
+                               "installed.\n\nInstall it now with winget?"):
+            subprocess.Popen(["cmd", "/k", "winget install --id Gyan.FFmpeg -e"],
+                             creationflags=0x00000010)      # CREATE_NEW_CONSOLE
+
     refresh()
     if not find_ffmpeg(cfg):
-        log("ffmpeg not found. Install it with:  winget install Gyan.FFmpeg")
+        log(FFMPEG_HELP)
     else:
         log(f"Using ffmpeg: {find_ffmpeg(cfg)}")
     root.after(300, pump)
+    if READ_ONLY:
+        root.after(1500, root.destroy)
+    else:
+        if WINDOWS and not find_ffmpeg(cfg):
+            root.after(400, offer_ffmpeg)
+        if first_run:
+            root.after(500, setup)
     root.protocol("WM_DELETE_WINDOW", lambda: (stop_flag.set(), cur_cfg(), root.destroy()))
     root.mainloop()
 
 
 if __name__ == "__main__":
-    if "--update-all" in sys.argv:
+    if "--version" in sys.argv:
+        if sys.stdout:
+            print(VERSION)
+    elif "--update-all" in sys.argv:
         headless_update_all()
     else:
         run_gui()
