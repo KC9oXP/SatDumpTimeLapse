@@ -3,7 +3,7 @@
 #   bash packaging/linux/build.sh            .deb and AppImage
 #   bash packaging/linux/build.sh deb        only the .deb
 #   bash packaging/linux/build.sh appimage   only the AppImage
-# The AppImage needs python3-tk and python3-venv. Build it on the oldest Ubuntu it should run on.
+# Missing build tools are installed with apt. Build the AppImage on the oldest Ubuntu it should run on.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 WHAT="${1:-all}"
@@ -42,7 +42,18 @@ EOF
     dpkg-deb --build --root-owner-group "$root" "dist/SatDumpTimeLapse-$VERSION-linux-all.deb"
 }
 
+install_tools() {
+    command -v apt-get > /dev/null || return 0
+    local sudo="" pkg missing=()
+    [ "$(id -u)" = 0 ] || sudo=sudo
+    for pkg in python3-tk python3-venv python3-dev desktop-file-utils file curl; do
+        [ "$(dpkg-query -W -f='${db:Status-Status}' "$pkg" 2> /dev/null)" = installed ] || missing+=("$pkg")
+    done
+    [ ${#missing[@]} = 0 ] || $sudo apt-get install -y "${missing[@]}"
+}
+
 build_appimage() {
+    install_tools
     local app=build/AppDir tool=build/appimagetool
     rm -rf build/venv build/pyi "$app"
     "$PY" -m venv build/venv
